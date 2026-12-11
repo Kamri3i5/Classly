@@ -1,0 +1,91 @@
+# Builds Classly on GitHub's macOS machines, so no Mac is needed.
+#
+#  1. Runs the schedule-engine tests (swift test).
+#  2. Generates the Xcode project and compiles the app + widget for the simulator.
+#  3. Builds a device .ipa with the App Group entitlements embedded (fake-signed
+#     with ldid) and uploads it as the "Classly-ipa" artifact. Install it with
+#     Sideloadly, AltStore or SideStore (they re-sign it with your Apple ID),
+#     or with TrollStore on supported iOS versions. See README.md.
+
+name: Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  core-tests:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+      - name: Test ClasslyCore
+        working-directory: Packages/ClasslyCore
+        run: swift test
+
+  app:
+    runs-on: macos-latest
+    needs: core-tests
+    env:
+      CLASSLY_BUNDLE_PREFIX: com.classly.timetable
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: brew install xcodegen ldid
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build for simulator (compile check)
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project Classly.xcodeproj -scheme Classly -configuration Debug \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO | tee simulator-build.log | grep -E "error|warning: unre|BUILD" || true
+          grep -q "BUILD SUCCEEDED" simulator-build.log
+
+      - name: Build for device (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project Classly.xcodeproj -scheme Classly -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CLASSLY_BUNDLE_PREFIX="$CLASSLY_BUNDLE_PREFIX" | tee device-build.log | grep -E "error|BUILD" || true
+          grep -q "BUILD SUCCEEDED" device-build.log
+
+      - name: Embed entitlements and package .ipa
+        run: |
+          APP="build/Build/Products/Release-iphoneos/Classly.app"
+          APPEX="$APP/PlugIns/ClasslyWidgetExtension.appex"
+          test -d "$APPEX" || { echo "Widget extension missing from app bundle"; exit 1; }
+          for f in Classly/Classly.entitlements ClasslyWidget/ClasslyWidget.entitlements; do
+            sed "s/\$(CLASSLY_BUNDLE_PREFIX)/$CLASSLY_BUNDLE_PREFIX/g" "$f" > "$(basename "$f").resolved"
+          done
+          cat Classly.entitlements.resolved
+          ldid -SClasslyWidget.entitlements.resolved "$APPEX/ClasslyWidgetExtension"
+          ldid -SClassly.entitlements.resolved "$APP/Classly"
+          ldid -e "$APP/Classly"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry Classly.ipa Payload
+          ls -lh Classly.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Classly-ipa
+          path: Classly.ipa
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-logs
+          path: "*.log"
