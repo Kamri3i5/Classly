@@ -1,11 +1,14 @@
 # Builds Classly on GitHub's macOS machines, so no Mac is needed.
 #
-#  1. Runs the schedule-engine tests (swift test).
-#  2. Generates the Xcode project and compiles the app + widget for the simulator.
-#  3. Builds a device .ipa with the App Group entitlements embedded (fake-signed
-#     with ldid) and uploads it as the "Classly-ipa" artifact. Install it with
-#     Sideloadly, AltStore or SideStore (they re-sign it with your Apple ID),
-#     or with TrollStore on supported iOS versions. See README.md.
+#  core-tests: runs the schedule-engine tests (swift test).
+#  app:        generates the Xcode project, compiles app + widget for the
+#              simulator, then builds a device .ipa with the App Group
+#              entitlements embedded (fake-signed with ldid) and uploads it as
+#              the "Classly-ipa" artifact. Install it with SideStore, AltStore,
+#              Sideloadly or TrollStore (see README.md).
+#
+# Errors are also published as annotations (scripts/report-errors.sh), which
+# anyone can read on the run page without opening the logs.
 
 name: Build
 
@@ -25,11 +28,20 @@ jobs:
           swift --version
       - name: Test ClasslyCore
         working-directory: Packages/ClasslyCore
-        run: swift test
+        run: |
+          set +e
+          swift test 2>&1 | tee ../../core-tests.log
+          status=${PIPESTATUS[0]}
+          if [ $status -ne 0 ]; then bash ../../.github/scripts/report-errors.sh ../../core-tests.log "ClasslyCore tests"; fi
+          exit $status
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: core-tests-log
+          path: core-tests.log
 
   app:
     runs-on: macos-latest
-    needs: core-tests
     env:
       CLASSLY_BUNDLE_PREFIX: com.classly.timetable
     steps:
@@ -43,29 +55,36 @@ jobs:
 
       - name: Build for simulator (compile check)
         run: |
-          set -o pipefail
+          set +e
           xcodebuild build \
             -project Classly.xcodeproj -scheme Classly -configuration Debug \
             -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
-            CODE_SIGNING_ALLOWED=NO | tee simulator-build.log | grep -E "error|warning: unre|BUILD" || true
-          grep -q "BUILD SUCCEEDED" simulator-build.log
+            CODE_SIGNING_ALLOWED=NO > simulator-build.log 2>&1
+          status=$?
+          tail -5 simulator-build.log
+          if [ $status -ne 0 ]; then bash .github/scripts/report-errors.sh simulator-build.log "Simulator build"; fi
+          exit $status
 
       - name: Build for device (unsigned)
         run: |
-          set -o pipefail
+          set +e
           xcodebuild build \
             -project Classly.xcodeproj -scheme Classly -configuration Release \
             -sdk iphoneos -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            CLASSLY_BUNDLE_PREFIX="$CLASSLY_BUNDLE_PREFIX" | tee device-build.log | grep -E "error|BUILD" || true
-          grep -q "BUILD SUCCEEDED" device-build.log
+            CLASSLY_BUNDLE_PREFIX="$CLASSLY_BUNDLE_PREFIX" > device-build.log 2>&1
+          status=$?
+          tail -5 device-build.log
+          if [ $status -ne 0 ]; then bash .github/scripts/report-errors.sh device-build.log "Device build"; fi
+          exit $status
 
       - name: Embed entitlements and package .ipa
         run: |
+          set -e
           APP="build/Build/Products/Release-iphoneos/Classly.app"
           APPEX="$APP/PlugIns/ClasslyWidgetExtension.appex"
-          test -d "$APPEX" || { echo "Widget extension missing from app bundle"; exit 1; }
+          test -d "$APPEX" || { echo "::error::Widget extension missing from app bundle"; exit 1; }
           for f in Classly/Classly.entitlements ClasslyWidget/ClasslyWidget.entitlements; do
             sed "s/\$(CLASSLY_BUNDLE_PREFIX)/$CLASSLY_BUNDLE_PREFIX/g" "$f" > "$(basename "$f").resolved"
           done
