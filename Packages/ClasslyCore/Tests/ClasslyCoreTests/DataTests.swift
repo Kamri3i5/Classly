@@ -113,8 +113,9 @@ final class DataTests: XCTestCase {
         let json = """
         {"version":1,"sessions":[{"title":"Old","weekday":2,"startMinute":600,"durationMinutes":60}]}
         """
+        let store = SharedStore(directory: directory)   // creates the directory
         try Data(json.utf8).write(to: directory.appendingPathComponent(SharedStore.scheduleFileName))
-        let sessions = SharedStore(directory: directory).loadSessions()
+        let sessions = store.loadSessions()
         XCTAssertEqual(sessions.count, 1)
         XCTAssertEqual(sessions[0].recurrence, .weekly)
         XCTAssertEqual(sessions[0].room, "")
